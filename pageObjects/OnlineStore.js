@@ -31,7 +31,24 @@ export class OnlineStore {
     this.unavailableInCart = page.getByText(
       "This item is no longer available at this store. Remove it to continue.",
     );
+
+    // Stores that allow online ordering for approved customers only show this
+    // banner (with a message for the customer's state) instead of products.
+    this.accessGate = page.getByRole("alert").filter({ hasText: /is for approved customers/ });
+    this.productLinks = page.locator('main a[href*="/product/"]');
+    this.storeNavigation = page.getByRole("complementary", { name: "Store navigation" });
+    this.sidebarCategoryLinks = this.storeNavigation.locator('a[href*="isSideBarFilter=true"]');
   }
+
+  // Messages on the approved-customers banner.
+  static ACCESS_MESSAGES = {
+    guest:
+      "This store is only available to approved customers. Please sign in or create an account to request access.",
+    unapproved:
+      "Your account does not have access to this online store. Please contact the store for more information.",
+    pickupOnly: "Your account is approved for pickup orders only at this store.",
+    deliveryOnly: "Your account is approved for delivery orders only at this store.",
+  };
 
   productUrl(productId, categoryId) {
     return `${webBaseUrl}/product/${this.merchantId}?orderMethod=pickup&categoryid=${categoryId}&product=${productId}`;
@@ -71,9 +88,57 @@ export class OnlineStore {
     });
   }
 
-  async openHome() {
-    await this.page.goto(this.homeUrl, { waitUntil: "domcontentloaded" });
+  async openHome(orderMethod = "pickup") {
+    const url = this.homeUrl.replace("orderMethod=pickup", `orderMethod=${orderMethod}`);
+    await this.page.goto(url, { waitUntil: "domcontentloaded" });
     await expect(this.openCartBtn).toBeVisible({ timeout: 60_000 });
+    await this.dismissPopups();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Approved-customers-only stores
+  // ---------------------------------------------------------------------------
+
+  // Opens the store home and returns the check_store_access answer for the
+  // signed-in customer ({ access, allow_pickup, allow_delivery, ... }).
+  async openHomeWithAccess(orderMethod = "pickup") {
+    const response = this.page.waitForResponse(
+      (res) => res.request().method() === "POST" && /check_store_access/.test(res.url()),
+      { timeout: 60_000 },
+    );
+    await this.openHome(orderMethod);
+    return (await response).json();
+  }
+
+  async verifyAccessGate(message) {
+    await expect(this.accessGate).toBeVisible({ timeout: 60_000 });
+    await expect(this.accessGate).toContainText(message);
+    await expect(this.productLinks).toHaveCount(0);
+  }
+
+  async verifyStoreOpen() {
+    await expect(this.productLinks.first()).toBeVisible({ timeout: 60_000 });
+    await expect(this.accessGate).toBeHidden();
+  }
+
+  // First product on the store home, as { productId, categoryId }.
+  async firstProduct() {
+    const href = await this.productLinks.first().getAttribute("href");
+    const url = new URL(href, this.page.url());
+    return { productId: url.searchParams.get("product"), categoryId: url.searchParams.get("categoryid") };
+  }
+
+  // Signs in from the banner's "Sign in" button; the app sends the customer
+  // back to the store without a full page load.
+  async signInFromStore(username, password) {
+    await this.openHome();
+    await this.accessGate.getByRole("button", { name: "Sign in" }).click();
+    await this.page.locator('input[name="username"]').fill(username);
+    await this.page.locator('input[name="password"]').fill(password);
+    await this.page.locator('input[name="password"]').press("Enter");
+    await expect(this.page.getByRole("button", { name: "Open account menu" })).toBeVisible({
+      timeout: 60_000,
+    });
     await this.dismissPopups();
   }
 
