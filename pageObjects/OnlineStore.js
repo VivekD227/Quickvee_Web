@@ -50,8 +50,19 @@ export class OnlineStore {
     deliveryOnly: "Your account is approved for delivery orders only at this store.",
   };
 
+  // Order method of this store page: "pickup" (default) or "delivery".
+  get orderMethod() {
+    return this.homeUrl.includes("orderMethod=delivery") ? "delivery" : "pickup";
+  }
+
+  // Same store page for delivery orders.
+  useDelivery() {
+    this.homeUrl = this.homeUrl.replace("orderMethod=pickup", "orderMethod=delivery");
+    return this;
+  }
+
   productUrl(productId, categoryId) {
-    return `${webBaseUrl}/product/${this.merchantId}?orderMethod=pickup&categoryid=${categoryId}&product=${productId}`;
+    return `${webBaseUrl}/product/${this.merchantId}?orderMethod=${this.orderMethod}&categoryid=${categoryId}&product=${productId}`;
   }
 
   // ---------------------------------------------------------------------------
@@ -274,6 +285,79 @@ export class OnlineStore {
       await expect(this.paymentHeading).toBeVisible({ timeout: 5_000 });
     }).toPass({ timeout: 60_000 });
     await this.dismissPopups();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Coupons (payment page)
+  // ---------------------------------------------------------------------------
+
+  // Applies a coupon code on the payment page. Returns the check_coupon body,
+  // the note under the coupon box and the "Coupon Discount" line ("" when no
+  // discount was given).
+  async applyCoupon(code) {
+    const couponBox = this.page.getByPlaceholder("Enter Coupon Code");
+    const response = this.page.waitForResponse(
+      (res) => res.request().method() === "POST" && /check_coupon/.test(res.url()),
+      { timeout: 30_000 },
+    );
+    await couponBox.fill(code);
+    await this.page.getByRole("button", { name: /apply/i }).first().click();
+    const body = await (await response).json();
+    await this.page.waitForLoadState("networkidle", { timeout: 10_000 }).catch(() => {});
+    const text = await this.page.locator("body").innerText();
+    const note = (text.split("Do you have any discount code?")[1] || "")
+      .split("Use Loyalty")[0]
+      .replace("Only one discount code per order can be applied.", "")
+      .replace("View All Coupons", "")
+      .replace(/\s+/g, " ")
+      .trim();
+    const discount = (text.match(/Coupon Discount\s*\n?\s*-\s*\$\s*([\d.]+)/) || [])[1] || "";
+    return { body, note, discount };
+  }
+
+  // Takes an applied coupon off, or clears the coupon box.
+  async removeCoupon() {
+    const remove = this.page.getByText("Remove", { exact: true }).first();
+    if (await remove.isVisible().catch(() => false)) {
+      await remove.click();
+      await expect(this.page.getByText(/Coupon Discount/)).toBeHidden({ timeout: 15_000 });
+    } else {
+      await this.page.getByPlaceholder("Enter Coupon Code").fill("");
+    }
+  }
+
+  // Codes listed in the store's Coupons popup (List Online coupons).
+  async listedCouponCodes() {
+    const response = this.page.waitForResponse(
+      (res) => res.request().method() === "POST" && /coupon_list/.test(res.url()),
+      { timeout: 30_000 },
+    );
+    await this.openHome();
+    await this.storeNavigation.getByRole("button", { name: "Coupons" }).click();
+    const body = await (await response).json();
+    const popup = this.page.getByRole("dialog").last();
+    await expect(popup).toBeVisible();
+    const popupText = await popup.innerText();
+    await this.page.keyboard.press("Escape");
+    return { api: (body.result || []).map((c) => c.name), popupText };
+  }
+
+  // Adds one product with the given quantity from its product page.
+  async addProductQuantity(productId, categoryId, quantity) {
+    await this.verifyProductOpens(productId, categoryId);
+    await this.page.waitForTimeout(2_000);
+    const increase = this.page.getByRole("button", { name: "Increase quantity" });
+    const shown = increase.locator("xpath=..");
+    // A click made while the page is still settling can be lost, so click
+    // again until the quantity moves (never past the next value).
+    for (let i = 1; i < quantity; i++) {
+      await expect(async () => {
+        if ((await shown.innerText()).trim() === String(i)) await increase.click();
+        await expect(shown).toHaveText(String(i + 1), { timeout: 2_000 });
+      }).toPass({ timeout: 30_000 });
+    }
+    await this.addToCartBtn.click();
+    await this.page.waitForLoadState("networkidle", { timeout: 15_000 }).catch(() => {});
   }
 
   // Cash and Pickup Now when offered; otherwise (or with later=true) Pickup
