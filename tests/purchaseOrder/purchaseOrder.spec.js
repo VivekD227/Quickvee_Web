@@ -156,6 +156,7 @@ test.describe("Purchase Order Module", () => {
       await expect(po.lineCost(product.name)).toHaveValue(product.cost);
       await po.verifySaveButtonsEnabled();
       await po.verifyTotals(1, product.cost);
+      await po.verifyAddBarsBelowLines();
     });
 
     // Known bug (reported): the quantity keeps a minus sign ("-5"), and a PO
@@ -273,6 +274,8 @@ test.describe("Purchase Order Module", () => {
     test("Edit draft quantity and cost", async () => {
       await po.openPo(mainPo);
       await po.startEdit();
+      // Scan and Search bars are below the lines in edit too, as on a new PO.
+      await po.verifyAddBarsBelowLines();
       mainPo.lines[0].qty = 4;
       mainPo.lines[0].cost = 3;
       await po.setLineQty(product.name, 4, true);

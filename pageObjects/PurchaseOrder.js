@@ -564,6 +564,18 @@ class PurchaseOrder {
     return this.readApi(await responsePromise, "auto_po_list");
   }
 
+  // The Scan UPC box and the Search button sit right below the last line, on
+  // the new form and when editing (they used to be above the lines in edit).
+  async verifyAddBarsBelowLines() {
+    const removeBtns = this.page.getByRole("button", { name: /^Remove / });
+    await expect(removeBtns.first()).toBeVisible();
+    const lastLine = await removeBtns.last().boundingBox();
+    const scan = await this.scanInput.boundingBox();
+    const search = await this.addItemsBtn.boundingBox();
+    expect(scan.y, "Scan UPC box below the last line").toBeGreaterThan(lastLine.y);
+    expect(search.y, "Search button below the last line").toBeGreaterThan(lastLine.y);
+  }
+
   // Product names of the form's lines, top to bottom.
   async lineNames(candidates) {
     const found = [];
