@@ -38,6 +38,8 @@ module.exports = {
     managerStore_URL: apiNode("ci/Store_setting_react_api/getManagerStores"),
     deleteEmployee_URL: apiCi("Store_setting_react_api/delete_employee"),
     addEmployee_URL: apiCi("Store_setting_react_api/addEdit_employee"),
+    employeeById_URL: apiCi("Store_setting_react_api/getEmployeeByEmpid"),
+    employeeListAll_URL: apiCi("Store_setting_react_api/employee_list"),
     forverDeleteEmployee_URL: apiCi(
       "Store_setting_react_api/forever_delete_employee",
     ),

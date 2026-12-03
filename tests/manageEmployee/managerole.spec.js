@@ -1,12 +1,12 @@
 import { test, expect } from "@playwright/test";
-import { EmployeeManagement } from "../pageObjects/EmployeeManagement";
-import { LoginPage } from "../pageObjects/LoginPage";
-import { Dashboard } from "../pageObjects/Dashboard";
-import { ManageRole } from "../pageObjects/ManageRole";
-import { navigateToLoginPage } from "../utilities/helper/navigationHelper";
-import { getPreset } from "../utilities/apiHelper/getPermissionPreset.js";
-import merchants from "../api/testData/merchants.json";
-import routes from "../utilities/routes.js";
+import { EmployeeManagement } from "../../pageObjects/EmployeeManagement";
+import { LoginPage } from "../../pageObjects/LoginPage";
+import { Dashboard } from "../../pageObjects/Dashboard";
+import { ManageRole } from "../../pageObjects/ManageRole";
+import { navigateToLoginPage } from "../../utilities/helper/navigationHelper";
+import { getPreset } from "../../utilities/apiHelper/getPermissionPreset.js";
+import merchants from "../../api/testData/merchants.json";
+import routes from "../../utilities/routes.js";
 
 const ROLES = ["Manager", "Cashier", "Driver", "Time Clock Only"];
 // 179 until Nov 2026; the app added 4 permissions.

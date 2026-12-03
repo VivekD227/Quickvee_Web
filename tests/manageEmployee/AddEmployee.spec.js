@@ -1,12 +1,12 @@
 import { test, expect } from "@playwright/test";
-import { EmployeeManagement } from "../pageObjects/EmployeeManagement";
-import { LoginPage } from "../pageObjects/LoginPage";
-import { Dashboard } from "../pageObjects/Dashboard";
-import { AddEmployee } from "../pageObjects/AddEmployee";
-import { ManageRole } from "../pageObjects/ManageRole";
-import { navigateToLoginPage } from "../utilities/helper/navigationHelper";
-import merchants from "../api/testData/merchants.json";
-import routes from "../utilities/routes.js";
+import { EmployeeManagement } from "../../pageObjects/EmployeeManagement";
+import { LoginPage } from "../../pageObjects/LoginPage";
+import { Dashboard } from "../../pageObjects/Dashboard";
+import { AddEmployee } from "../../pageObjects/AddEmployee";
+import { ManageRole } from "../../pageObjects/ManageRole";
+import { navigateToLoginPage } from "../../utilities/helper/navigationHelper";
+import merchants from "../../api/testData/merchants.json";
+import routes from "../../utilities/routes.js";
 
 const STORE_NAME = "Test Automation";
 const EXISTING_EMPLOYEE_EMAIL = "vivekdemp@gmail.com";
