@@ -37,7 +37,9 @@ export default defineConfig({
   projects: [
     {
       name: "chromium",
-      use: { ...devices["Desktop Chrome"] },
+      // PW_CHANNEL=chrome (or msedge) runs on the installed browser instead of
+      // the bundled Chromium.
+      use: { ...devices["Desktop Chrome"], ...(process.env.PW_CHANNEL && { channel: process.env.PW_CHANNEL }) },
     },
 
     // {

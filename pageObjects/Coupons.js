@@ -77,7 +77,7 @@ class Coupons {
       .getByRole("checkbox")
       .first();
     this.duplicateCouponError = page.getByText(
-      /Coupon name already exist/i,
+      /Coupon (name|code) already exist/i,
     );
     this.editFormHeading = page.getByText(/Edit Order Coupon/i);
     this.saveBtn = page.getByRole("button", { name: "Save", exact: true });
@@ -119,11 +119,8 @@ class Coupons {
   // Cards render after the list call, so the API decides whether the coupon
   // still exists.
   async deleteIfPresent(code) {
-    const listPromise = this.waitForCouponListApi();
-    await this.openOrderCouponsPage();
-    const body = await (await listPromise).json().catch(() => null);
-    const names = (body?.data ?? []).map((c) => c.name);
-    if (body && !names.includes(code)) return;
+    const names = (await this.listCoupons()).map((c) => c.name);
+    if (!names.includes(code)) return;
     await expect(this.page.getByText(code, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
     await this.deleteOrderCoupon(code);
   }
@@ -362,10 +359,20 @@ class Coupons {
 
   // The coupon as the list API returns it for the current store, or null.
   async findCouponInList(code) {
-    const listPromise = this.waitForCouponListApi();
-    await this.openOrderCouponsPage();
-    const body = await (await listPromise).json().catch(() => null);
-    return (body?.data ?? []).find((c) => c.name === code) ?? null;
+    return (await this.listCoupons()).find((c) => c.name === code) ?? null;
+  }
+
+  // Coupons of the current store from the list API. The list body can be gone
+  // when the page fetched it twice, so the page is opened again until a body
+  // is read.
+  async listCoupons() {
+    for (let attempt = 1; ; attempt++) {
+      const listPromise = this.waitForCouponListApi();
+      await this.openOrderCouponsPage();
+      const body = await (await listPromise).json().catch(() => null);
+      if (body) return body.data ?? [];
+      if (attempt === 3) throw new Error("Coupon list API body could not be read");
+    }
   }
 
   // MM/DD/YYYY for today plus the given number of days.
@@ -482,6 +489,10 @@ class Coupons {
     await editLink.click();
     await expect(this.page).toHaveURL(/\/edit-order-coupons\/\d+/);
     await expect(this.editFormHeading).toBeVisible();
+    // The saved values load after the form shows; saving before that sends
+    // an empty form ("Start date and end date are required").
+    await expect(this.couponCodeInput).toHaveValue(code, { timeout: 30_000 });
+    await expect(this.endDateInput).not.toHaveValue("", { timeout: 30_000 });
   }
 
   async verifyCouponCodeNotEditable(code) {
@@ -585,6 +596,38 @@ class Coupons {
   async deleteOrderCoupon(code) {
     await this.clickDeleteCoupon(code);
     await this.confirmDeleteCoupon(code);
+  }
+
+  // Clicks Save on the edit form and checks it stayed open without calling
+  // edit_coupon, showing each given message.
+  async expectSaveRefused(...messages) {
+    const editPromise = this.page
+      .waitForResponse((res) => res.request().method() === "POST" && res.url().includes("edit_coupon"), {
+        timeout: 8_000,
+      })
+      .catch(() => null);
+    await this.saveBtn.click();
+    expect(await editPromise, "the form must not call edit_coupon").toBeNull();
+    await expect(this.page).toHaveURL(/\/edit-order-coupons\/\d+/);
+    for (const message of messages) {
+      const text = message instanceof RegExp ? this.page.getByText(message) : this.page.getByText(message, { exact: true });
+      await expect(text.first()).toBeVisible();
+    }
+  }
+
+  // Turns List Online on or off for an existing coupon and saves it.
+  async setListOnline(code, on) {
+    await this.openEditCoupon(code);
+    if (on) await this.listOnlineCheckbox.check({ force: true });
+    else await this.listOnlineCheckbox.uncheck({ force: true });
+    if (on) await expect(this.listOnlineCheckbox).toBeChecked();
+    else await expect(this.listOnlineCheckbox).not.toBeChecked();
+    await this.saveEditedCoupon(code);
+  }
+
+  // Every coupon with this code in the current store's list (list API).
+  async couponsNamed(code) {
+    return (await this.listCoupons()).filter((c) => c.name === code);
   }
 }
 

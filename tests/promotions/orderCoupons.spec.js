@@ -1,11 +1,13 @@
 import { test, expect } from "@playwright/test";
 import { Coupons } from "../../pageObjects/Coupons";
 import { OnlineStore } from "../../pageObjects/OnlineStore";
+import { Products } from "../../pageObjects/Products";
 import { LoginPage } from "../../pageObjects/LoginPage";
 import { navigateToLoginPage } from "../../utilities/helper/navigationHelper";
 import { getStores } from "../../utilities/apiHelper/getStoresAPI";
 import sessionDataStorage from "../../utilities/helper/sessionDataStorage";
 import merchants from "../../api/testData/merchants.json";
+import { webBaseUrl } from "../../utilities/baseUrl";
 
 // Promotions > Coupons > Order Coupon in the merchant panel.
 //
@@ -15,9 +17,13 @@ import merchants from "../../api/testData/merchants.json";
 // afterAll.
 //
 // The checkout tests apply coupons on the online store's payment page as an
-// approved customer (QV_CUSTOMER_USER / QV_CUSTOMER_PASS, with ID on file) and
-// never place an order. They use one $20 product in no other deal
+// approved customer (QV_CUSTOMER_USER / QV_CUSTOMER_PASS, with ID on file);
+// only "Order placed with a coupon" places an order (cash, pickup). They use a
+// $20 product in no other deal
 // (QV_COUPON_PRODUCT_ID / QV_COUPON_CATEGORY_ID, default Auto NoTax on Ash Rum).
+// The tax test and the order test use a $20 product with the store tax
+// (QV_COUPON_TAX_PRODUCT, default "QA Coupon Tax Product"). It stays in the
+// store; a run adds it once when it is missing.
 
 const STORE = process.env.QV_COUPON_STORE || "ash";
 const ON_AUTOMATION = STORE === merchants.merchantLogin.storename;
@@ -28,6 +34,7 @@ const CUSTOMER_PASS = process.env.QV_CUSTOMER_PASS;
 const PRODUCT_ID = process.env.QV_COUPON_PRODUCT_ID || "14407773";
 const CATEGORY_ID = process.env.QV_COUPON_CATEGORY_ID || "102995";
 const PRODUCT_PRICE = 20;
+const TAX_PRODUCT_NAME = process.env.QV_COUPON_TAX_PRODUCT || "QA Coupon Tax Product";
 // Another store of the same login for "Copy coupon to other stores".
 const COPY_STORE = process.env.QV_COUPON_COPY_STORE || "Chain Smoker";
 
@@ -97,7 +104,7 @@ test.describe("Coupons Module", () => {
   });
 
   // Payment page with the product in the cart (quantity 1 or 3).
-  async function openCheckout(browser, quantity) {
+  async function openCheckout(browser, quantity, productId = PRODUCT_ID, categoryId = CATEGORY_ID) {
     if (!shop) {
       shopContext = await browser.newContext();
       const shopPage = await shopContext.newPage();
@@ -106,9 +113,23 @@ test.describe("Coupons Module", () => {
       await shop.login(CUSTOMER_USER, CUSTOMER_PASS);
     }
     await shop.clearCart();
-    await shop.addProductQuantity(PRODUCT_ID, CATEGORY_ID, quantity);
+    await shop.addProductQuantity(productId, categoryId, quantity);
     await shop.goToPayment();
   }
+
+  // The taxed product ({ productId, categoryId }), found or added once per run
+  // with the merchant page; the coupons page is opened again afterwards.
+  let taxProductPromise;
+  function taxProduct() {
+    taxProductPromise ??= (async () => {
+      const product = await new Products(page).findOrCreateTaxedProduct({ name: TAX_PRODUCT_NAME });
+      await coupons.openOrderCouponsPage();
+      return product;
+    })();
+    return taxProductPromise;
+  }
+  // "Sales Tax (7.75%)" line of the payment page.
+  const TAX_LABEL = "Sales\\s+Tax[^\\n$]*";
 
   test("Verify Coupons page UI elements are displayed", async () => {
     await coupons.verifyCouponsPageUI();
@@ -525,14 +546,17 @@ test.describe("Coupons Module", () => {
 
     test("Order placed with a coupon keeps the coupon discount", async ({ browser }) => {
       // Uses the coupon with a redemption limit of 1 (checked by the next test).
+      // Placed with the taxed product, so the receipt also shows the tax.
       const code = checkout.limited.code;
-      await openCheckout(browser, 1);
+      const { productId, categoryId } = await taxProduct();
+      await openCheckout(browser, 1, productId, categoryId);
       const result = await shop.applyCoupon(code);
       expect(result.discount).toBe("1.00");
       await shop.chooseCashPickup();
       const order = await shop.placeOrder();
       expect(order.orderId, JSON.stringify(order)).toBeTruthy();
       checkout.limited.used = true;
+      checkout.limited.orderId = order.orderId;
       console.log(`Order with coupon ${code}: ${order.orderId}`);
 
       // Receipt page after the order.
@@ -540,6 +564,13 @@ test.describe("Coupons Module", () => {
       const receipt = (await shop.page.locator("body").innerText()).replace(/\s+/g, " ");
       expect(receipt).toContain(`Coupon (${code}) -$1.00`);
       expect(receipt).toContain(`Net Sale $${(PRODUCT_PRICE - 1).toFixed(2)}`);
+      // Tax is charged on the amount after the coupon ($19.00).
+      const net = (PRODUCT_PRICE - 1).toFixed(2);
+      const taxLine = receipt.match(new RegExp(`Sales Tax ([\\d.]+)% \\$${net} \\$([\\d.]+)`));
+      expect(taxLine, `receipt tax line on $${net}`).not.toBeNull();
+      const [, rate, taxDue] = taxLine;
+      expect(Number(taxDue)).toBeCloseTo(Math.round((PRODUCT_PRICE - 1) * Number(rate)) / 100, 2);
+      expect(receipt).toContain(`Total Tax $${taxDue}`);
     });
 
     test("Coupon with a redemption limit of 1 is refused once used", async ({ browser }) => {
@@ -550,6 +581,368 @@ test.describe("Coupons Module", () => {
       expect(result.note).toContain("This coupon has already been used or it's no longer valid.");
       expect(result.discount).toBe("");
       await shop.removeCoupon();
+    });
+
+    test("Removing the coupon restores the order total", async ({ browser }) => {
+      await openCheckout(browser, 1);
+      const before = await shop.orderTotal();
+
+      const result = await shop.applyCoupon(checkout.listed.code);
+      expect(result.discount).toBe("1.00");
+      await expect.poll(() => shop.orderTotal(), { message: "total with the coupon" }).toBeCloseTo(before - 1, 2);
+
+      await shop.removeCoupon();
+      await expect(shop.page.getByText(/Coupon Discount/)).toHaveCount(0);
+      await expect(shop.page.getByPlaceholder("Enter Coupon Code")).toHaveValue("");
+      await expect.poll(() => shop.orderTotal(), { message: "total after removing the coupon" }).toBeCloseTo(before, 2);
+    });
+
+    test("Minimum quantity coupon stops applying when the cart drops below it", async ({ browser }) => {
+      await openCheckout(browser, 3);
+      const at = await shop.applyCoupon(checkout.minQty.code);
+      expect(at.discount).toBe("1.00");
+
+      // Same cart with 1 item: the coupon must not carry its discount over.
+      await openCheckout(browser, 1);
+      await expect(shop.page.getByText(/Coupon Discount/)).toHaveCount(0);
+      await shop.removeCoupon();
+    });
+
+    test("List Online turned on and off from Edit shows and hides the coupon online", async () => {
+      const code = checkout.minOrder.code;
+      await coupons.openOrderCouponsPage();
+      await coupons.setListOnline(code, true);
+      let listed = await shop.listedCouponCodes();
+      expect(listed.api).toContain(code);
+      expect(listed.popupText).toContain(code);
+
+      await coupons.openOrderCouponsPage();
+      await coupons.setListOnline(code, false);
+      listed = await shop.listedCouponCodes();
+      expect(listed.api).not.toContain(code);
+      expect(listed.popupText).not.toContain(code);
+    });
+
+    test("Tax is worked out on the amount after the coupon", async ({ browser }) => {
+      const { productId, categoryId } = await taxProduct();
+      await openCheckout(browser, 1, productId, categoryId);
+      const taxBefore = await shop.summaryAmount(TAX_LABEL);
+      expect(taxBefore, "the product must be taxed").toBeGreaterThan(0);
+
+      // $1 off the $20 product: tax on $19.
+      const result = await shop.applyCoupon(checkout.listed.code);
+      expect(result.discount).toBe("1.00");
+      await expect
+        .poll(() => shop.summaryAmount(TAX_LABEL), { message: "tax with the coupon" })
+        .toBeCloseTo((taxBefore * (PRODUCT_PRICE - 1)) / PRODUCT_PRICE, 1);
+      expect(await shop.summaryAmount(TAX_LABEL)).toBeLessThan(taxBefore);
+      await shop.removeCoupon();
+      await expect.poll(() => shop.summaryAmount(TAX_LABEL), { message: "tax after removing" }).toBe(taxBefore);
+      await shop.clearCart();
+    });
+
+    test("Order with a coupon shows the coupon in the merchant's online orders", async () => {
+      test.skip(!checkout.limited.orderId, "Needs the order from \"Order placed with a coupon\"");
+      const { orderId, code } = checkout.limited;
+      await page.goto(`${webBaseUrl}/merchants/order-new/online-new`, { waitUntil: "domcontentloaded" });
+      const search = page.getByPlaceholder(/Search by Order ID/);
+      await search.fill(orderId);
+      await search.press("Enter");
+      await expect(page.getByText(orderId).first()).toBeVisible({ timeout: 60_000 });
+      await page.getByText("View Details", { exact: true }).first().click();
+
+      const panel = page.locator("div").filter({ hasText: "Order Details" }).filter({ hasText: "Net Sale" }).last();
+      await expect(panel).toContainText(orderId, { timeout: 30_000 });
+      const text = (await panel.innerText()).replace(/\s+/g, " ");
+      const net = (PRODUCT_PRICE - 1).toFixed(2);
+      expect(text).toContain(`Coupon (${code}) -$1.00`);
+      expect(text).toContain(`Net Sale $${net}`);
+      // Tax on the amount after the coupon.
+      expect(text).toMatch(new RegExp(`Sales Tax \\([\\d.]+%\\) \\$${net} \\$[\\d.]+`));
+      await coupons.openOrderCouponsPage();
+    });
+
+    test("Coupon copied to another store applies at that store's checkout", async () => {
+      test.skip(
+        Number(sessionDataStorage.get("storeCount") ?? 0) <= 1,
+        "Copy to other stores needs a login with more than one store",
+      );
+      test.setTimeout(400_000);
+      const code = `QAOCCPS${stamp}`;
+      created.add(code);
+      await coupons.openOrderCouponsPage();
+      await coupons.openAddOrderCouponForm();
+      await coupons.submitNewCoupon(code, { minOrder: "5.00", discount: "1.00", copyTo: COPY_STORE });
+
+      const home = await coupons.currentStore();
+      await coupons.switchStore(COPY_STORE);
+      let store = null;
+      try {
+        // The copy is queued; give it a little time.
+        await expect
+          .poll(() => coupons.findCouponInList(code), {
+            timeout: 120_000,
+            intervals: [5_000, 10_000, 20_000],
+            message: `${code} copied to ${COPY_STORE}`,
+          })
+          .not.toBeNull();
+        const storeLink = await page.getByRole("link", { name: /View online store/i }).first().getAttribute("href");
+        const copyMerchantId = storeLink.match(/\/merchant\/([^/?]+)/)[1];
+        const { productId, categoryId } = await new Products(page).findOrCreateTaxedProduct({ name: TAX_PRODUCT_NAME });
+
+        store = new OnlineStore(shop.page, copyMerchantId);
+        await store.clearCart();
+        await store.addProductQuantity(productId, categoryId, 1);
+        await store.goToPayment();
+        const result = await store.applyCoupon(code);
+        expect(result.discount, `${code} at ${COPY_STORE}`).toBe("1.00");
+        await store.removeCoupon();
+      } finally {
+        if (store) await store.clearCart().catch(() => {});
+        await coupons.deleteIfPresent(code).catch((e) => console.log(`Cleanup ${code} in ${COPY_STORE}: ${e.message}`));
+        await coupons.switchStore(home);
+      }
+      await coupons.openOrderCouponsPage();
+    });
+
+    test("Loyalty points can be used together with a coupon", async ({ browser }) => {
+      // Skipped when the customer has no points to use, loyalty is off in the
+      // store settings, or the product's category does not allow points.
+      await openCheckout(browser, 1);
+      const loyaltyBox = shop.page.getByPlaceholder("Enter the $ amount");
+      const pageText = await shop.page.locator("body").innerText();
+      const points = Number((pageText.match(/Points = \$([\d,.]+)\)/) || [])[1]?.replace(/,/g, "") ?? 0);
+      test.skip(!(await loyaltyBox.isVisible().catch(() => false)), "Loyalty points are not offered at checkout");
+      test.skip(points < 1, `Customer has $${points} of loyalty points`);
+
+      const before = await shop.orderTotal();
+      const result = await shop.applyCoupon(checkout.listed.code);
+      expect(result.discount).toBe("1.00");
+      await loyaltyBox.click();
+      await loyaltyBox.pressSequentially("1", { delay: 50 });
+      await loyaltyBox.press("Tab");
+      const refused = shop.page.getByRole("dialog").filter({ hasText: /Loyalty Points cannot be applied/i });
+      if (await refused.isVisible({ timeout: 5_000 }).catch(() => false)) {
+        await shop.popupOkBtn.click();
+        await shop.removeCoupon();
+        test.skip(true, "This product's category does not allow loyalty points");
+      }
+      // The coupon stays and both come off the total.
+      await expect(shop.page.getByText(/Coupon Discount/)).toHaveCount(1);
+      await expect.poll(() => shop.orderTotal(), { message: "total with coupon and points" }).toBeCloseTo(before - 2, 2);
+      await loyaltyBox.fill("");
+      await loyaltyBox.press("Tab");
+      await shop.removeCoupon();
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // More Add / Edit form checks. They are last so that, in this serial suite,
+  // a failure here does not skip the tests above.
+  // ---------------------------------------------------------------------------
+
+  test.describe("form checks", () => {
+    const valCode = `QAOCVAL${stamp}`;
+
+    test("Coupon not listed online cannot be added twice with the same code", async () => {
+      const code = `QAOCDUP${stamp}`;
+      created.add(code);
+      await coupons.openOrderCouponsPage();
+      await coupons.openAddOrderCouponForm();
+      await coupons.submitNewCoupon(code);
+      await coupons.openAddOrderCouponForm();
+      await coupons.verifyDuplicateCouponNameNotAllowed(code);
+    });
+
+    test("Code of a deleted coupon can be used again", async () => {
+      const code = `QAOCRUS${stamp}`;
+      created.add(code);
+      await coupons.openOrderCouponsPage();
+      await coupons.openAddOrderCouponForm();
+      await coupons.submitNewCoupon(code);
+      await coupons.deleteOrderCoupon(code);
+      await coupons.openAddOrderCouponForm();
+      await coupons.submitNewCoupon(code);
+    });
+
+    test("Saved amounts are shown on the list", async () => {
+      created.add(valCode);
+      await coupons.openOrderCouponsPage();
+      await coupons.openAddOrderCouponForm();
+      await coupons.submitNewCoupon(valCode, { minOrder: "12.00", discount: "2.00" });
+
+      const saved = await coupons.findCouponInList(valCode);
+      expect(saved).not.toBeNull();
+      expect(Number(saved.min_amount)).toBe(12);
+      expect(Number(saved.discount)).toBe(2);
+
+      // Cards render after the list call.
+      await expect(coupons.page.getByText(valCode, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+      const card = coupons.page
+        .locator("div")
+        .filter({ has: coupons.page.getByText(valCode, { exact: true }) })
+        .filter({ hasText: "12.00" })
+        .filter({ hasText: /(^|[^\d])2\.00/ })
+        .last();
+      await expect(card).toBeVisible();
+    });
+
+    test("Cancel on Edit keeps the saved values", async () => {
+      await coupons.openOrderCouponsPage();
+      await coupons.openEditCoupon(valCode);
+      await coupons.descriptionInput.fill("Not saved");
+      await coupons.discountAmountInput.fill("3.00");
+      await coupons.cancelAddForm();
+
+      const saved = await coupons.findCouponInList(valCode);
+      expect(Number(saved.discount)).toBe(2);
+      await expect(coupons.page.getByText("Not saved")).toHaveCount(0);
+    });
+
+    test("Edit refuses a discount over the minimum order and a 0.00 discount", async () => {
+      await coupons.openOrderCouponsPage();
+      await coupons.openEditCoupon(valCode);
+
+      await coupons.discountAmountInput.fill("20.00");
+      await coupons.expectSaveRefused();
+      await expect(coupons.minGreaterThanDiscount).toBeVisible();
+      await coupons.popupOkBtn.click();
+      await expect(coupons.minGreaterThanDiscount).toBeHidden();
+
+      await coupons.discountAmountInput.fill("0.00");
+      await coupons.expectSaveRefused("Discount Amount is required");
+      await coupons.cancelAddForm();
+
+      const saved = await coupons.findCouponInList(valCode);
+      expect(Number(saved.discount)).toBe(2);
+    });
+
+    test("Switching Amount and Percentage shows the matching discount boxes", async () => {
+      await coupons.openOrderCouponsPage();
+      await coupons.openAddOrderCouponForm();
+      await expect(coupons.discountAmountInput).toBeVisible();
+      await expect(coupons.maxDiscountInput).toBeHidden();
+
+      await coupons.percentageTypeBtn.click();
+      await expect(coupons.discountPercentInput).toBeVisible();
+      await expect(coupons.maxDiscountInput).toBeVisible();
+      await expect(coupons.discountAmountInput).toBeHidden();
+
+      await coupons.amountTypeBtn.click();
+      await expect(coupons.discountAmountInput).toBeVisible();
+      await expect(coupons.discountPercentInput).toBeHidden();
+      await expect(coupons.maxDiscountInput).toBeHidden();
+      await coupons.cancelAddForm();
+    });
+
+    test("Amount boxes take digits only and fill from the right", async () => {
+      await coupons.openOrderCouponsPage();
+      await coupons.openAddOrderCouponForm();
+      for (const box of [coupons.minOrderInput, coupons.discountAmountInput]) {
+        await box.fill("");
+        await box.pressSequentially("1a2-b3!4");
+        await expect(box).toHaveValue("12.34");
+      }
+      await coupons.cancelAddForm();
+    });
+
+    test("Redemption limit turned on needs a limit above 0", async () => {
+      const code = `QAOCLIM${stamp}`;
+      created.add(code);
+      await coupons.openOrderCouponsPage();
+      await coupons.openAddOrderCouponForm();
+      await coupons.fillOrderCouponForm({ code, redemptionLimit: "" });
+      await coupons.expectAddRefused();
+      await coupons.redemptionLimitInput.fill("0");
+      await coupons.expectAddRefused();
+      await coupons.cancelAddForm();
+    });
+
+    test("Percentage coupon can be saved without a maximum discount", async () => {
+      // Maximum Discount is optional: the coupon is saved without a cap.
+      const code = `QAOCNMX${stamp}`;
+      created.add(code);
+      await coupons.openOrderCouponsPage();
+      await coupons.openAddOrderCouponForm();
+      await coupons.submitNewCoupon(code, { minOrder: "10.00", discount: "10.00", discountType: "percentage" });
+    });
+
+    test("Coupon code with spaces and symbols is not saved as typed", async () => {
+      const typed = `QA OC-${stamp}!`;
+      created.add(typed);
+      await coupons.openOrderCouponsPage();
+      await coupons.openAddOrderCouponForm();
+      await coupons.fillOrderCouponForm({ code: typed });
+      const shown = await coupons.couponCodeInput.inputValue();
+      created.add(shown);
+      // Either the box drops the spaces and symbols, or Add is refused.
+      if (!/^[A-Za-z0-9]+$/.test(shown)) await coupons.expectAddRefused();
+      await coupons.cancelAddForm();
+    });
+
+    test("Coupon code typed in lower case is saved in capitals", async () => {
+      // The checkout box turns codes into capitals, so a code saved in lower
+      // case could never be applied.
+      const lower = `qaoclow${stamp}`;
+      const upper = lower.toUpperCase();
+      created.add(lower);
+      created.add(upper);
+      await coupons.openOrderCouponsPage();
+      await coupons.openAddOrderCouponForm();
+      await coupons.fillOrderCouponForm({ code: lower });
+      const shown = await coupons.couponCodeInput.inputValue();
+      const added = coupons.page.waitForResponse(
+        (res) => res.request().method() === "POST" && res.url().includes("add_coupon"),
+      );
+      await coupons.addSubmitBtn.click();
+      expect((await added).status()).toBe(200);
+      expect(await coupons.findCouponInList(upper), `saved as ${upper} (box showed "${shown}")`).not.toBeNull();
+      expect(await coupons.findCouponInList(lower)).toBeNull();
+    });
+
+    test("Coupon code takes at most 15 characters", async () => {
+      await coupons.openOrderCouponsPage();
+      await coupons.openAddOrderCouponForm();
+      const typed = "ABCDEFGHIJ1234567890KLMNOPQRST";
+      await coupons.couponCodeInput.fill("");
+      await coupons.couponCodeInput.pressSequentially(typed, { delay: 10 });
+      await expect(coupons.couponCodeInput).toHaveValue(typed.slice(0, 15));
+      await coupons.cancelAddForm();
+    });
+
+    test("Copying to a store that already has the code updates that coupon", async () => {
+      test.skip(
+        Number(sessionDataStorage.get("storeCount") ?? 0) <= 1,
+        "Copy to other stores needs a login with more than one store",
+      );
+      test.setTimeout(400_000);
+      const code = `QAOCCP2${stamp}`;
+      created.add(code);
+      const home = await coupons.currentStore();
+      await coupons.switchStore(COPY_STORE);
+      try {
+        await coupons.openOrderCouponsPage();
+        await coupons.openAddOrderCouponForm();
+        await coupons.submitNewCoupon(code, { minOrder: "5.00", discount: "1.00" });
+
+        await coupons.switchStore(home);
+        await coupons.openOrderCouponsPage();
+        await coupons.openAddOrderCouponForm();
+        await coupons.submitNewCoupon(code, { minOrder: "5.00", discount: "2.00", copyTo: COPY_STORE });
+
+        await coupons.switchStore(COPY_STORE);
+        // The copy is queued; give it time to run before counting.
+        await coupons.page.waitForTimeout(90_000);
+        const copies = await coupons.couponsNamed(code);
+        expect(copies, `coupons named ${code} in ${COPY_STORE}`).toHaveLength(1);
+        // The copy updates the coupon already there.
+        expect(Number(copies[0].discount), "discount after the copy").toBe(2);
+      } finally {
+        if ((await coupons.currentStore()) !== COPY_STORE) await coupons.switchStore(COPY_STORE);
+        await coupons.deleteIfPresent(code).catch((e) => console.log(`Cleanup ${code} in ${COPY_STORE}: ${e.message}`));
+        await coupons.switchStore(home);
+      }
+      await coupons.openOrderCouponsPage();
     });
   });
 });

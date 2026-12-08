@@ -7362,6 +7362,79 @@ class Products {
     await this.columnHeadersDisplay();
     await this.verifyProductListOrEmptyState();
   }
+
+  // ---------------------------------------------------------------------------
+  // Fixed test products used by other modules
+  // ---------------------------------------------------------------------------
+
+  async openProductsPage() {
+    const { webBaseUrl } = require("../utilities/baseUrl");
+    await this.page.goto(`${webBaseUrl}/merchants/inventory/new-products`, {
+      waitUntil: "domcontentloaded",
+    });
+    await this.verifyProductsPageLoaded();
+    await this.waitForCatalogIdle();
+  }
+
+  // The product with exactly this name from the Products_list search, or
+  // null. Items carry `id` and the category id in `cotegory`.
+  async findProductByTitle(name) {
+    await this.openProductsPage();
+    const response = await this.searchListing(name);
+    const body = response ? await response.json().catch(() => null) : null;
+    const items = Array.isArray(body) ? body : body?.result ?? body?.data ?? [];
+    return (
+      items.find((p) => p.title === name && String(p.is_deleted) !== "1") ??
+      null
+    );
+  }
+
+  // A product kept in the store for other tests: found by name, or added once
+  // with the store's default tax (DefaultTax) when it is missing. Returns
+  // { productId, categoryId }.
+  async findOrCreateTaxedProduct({
+    name,
+    category = "Quickadd",
+    cost = "10.00",
+    price = "20.00",
+  }) {
+    let product = await this.findProductByTitle(name);
+    if (!product) {
+      await this.addProductBtnClick();
+      await this.selectSingleProductType();
+      await this.continueAddProductType();
+      await this.verifyAddSingleProductUrl();
+      await this.fillProductName(name);
+      await this.selectCategory(category);
+      await this.generateUpc();
+      await this.fillCost(cost);
+      await this.fillPrice(price);
+      // New products get DefaultTax; keep it.
+      await expect(this.defaultTaxName).toBeVisible();
+
+      const addPromise = this.page.waitForResponse(
+        (res) =>
+          res.request().method() === "POST" && this.isAddProductUrl(res.url()),
+        { timeout: 20_000 },
+      );
+      await this.saveProductClick();
+      this.assertHttp200(await addPromise, "add_product");
+      await expect(this.page).not.toHaveURL(/\/new-products\/add/, {
+        timeout: 15_000,
+      });
+      console.log(`Added taxed test product "${name}"`);
+
+      // The search list can lag a little behind the save.
+      await expect
+        .poll(async () => (product = await this.findProductByTitle(name)), {
+          timeout: 120_000,
+          intervals: [5_000, 10_000, 20_000],
+          message: `"${name}" in the product list`,
+        })
+        .not.toBeNull();
+    }
+    return { productId: String(product.id), categoryId: String(product.cotegory) };
+  }
 }
 
 module.exports = { Products };

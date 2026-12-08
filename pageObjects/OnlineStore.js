@@ -326,6 +326,25 @@ export class OnlineStore {
     }
   }
 
+  // Dollar amount of a line in the payment page's order summary, e.g.
+  // summaryAmount("Tax"). `label` is a regex source matched at the start of a
+  // line, so "Total" does not match "Sub Total". Returns the last match, or
+  // null when the line is not shown.
+  async summaryAmount(label) {
+    const text = await this.page.locator("body").innerText();
+    const pattern = new RegExp(`(?:^|\\n)[ \\t]*${label}[ \\t]*:?\\s*-?\\s*\\$\\s*([\\d,]+\\.\\d{2})`, "gi");
+    const matches = [...text.matchAll(pattern)];
+    if (!matches.length) return null;
+    return Number(matches[matches.length - 1][1].replace(/,/g, ""));
+  }
+
+  // Order total on the payment page.
+  async orderTotal() {
+    const total = await this.summaryAmount("(?:Grand\\s+)?Total");
+    expect(total, "order total shown on the payment page").not.toBeNull();
+    return total;
+  }
+
   // Codes listed in the store's Coupons popup (List Online coupons).
   async listedCouponCodes() {
     const response = this.page.waitForResponse(
