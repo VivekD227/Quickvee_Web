@@ -1,25 +1,34 @@
 import { test, expect } from "@playwright/test";
 import { ItemCoupons } from "../../pageObjects/ItemCoupons";
+import { Coupons } from "../../pageObjects/Coupons";
+import { Products } from "../../pageObjects/Products";
 import { LoginPage } from "../../pageObjects/LoginPage";
 import { navigateToLoginPage } from "../../utilities/helper/navigationHelper";
+import sessionDataStorage from "../../utilities/helper/sessionDataStorage";
+import { getStores } from "../../utilities/apiHelper/getStoresAPI";
 import merchants from "../../api/testData/merchants.json";
 
 // Promotions > Coupons > Item Coupon (Universal and Specific Item coupons).
+// Item coupons are not offered on the online store, so everything here is in
+// the merchant panel.
 //
 // Runs on the Ash Rum store (login store name "ash") with QV_MS_USER /
 // QV_MS_PASS, or on Test Automation with QV_COUPON_STORE=automation. Every
 // coupon a run creates is deleted in afterAll.
 //
-// The Specific Item coupon uses one product that is in no BOGO, Mix N' Match
-// or coupon deal (a coupon takes over a product that is already in a deal).
-// Override with QV_COUPON_PRODUCT (exact title) and QV_COUPON_PRODUCT_UPC.
+// Specific Item coupons use two products kept in the store for these tests
+// ("QA Item Coupon Product A" / "B", override with QV_ITEM_COUPON_PRODUCT_A /
+// _B); a run adds them once when they are missing. They must be in no BOGO,
+// Mix N' Match or coupon deal.
 
 const STORE = process.env.QV_COUPON_STORE || "ash";
 const ON_AUTOMATION = STORE === merchants.merchantLogin.storename;
 const MERCHANT_USER = ON_AUTOMATION ? merchants.merchantLogin.username : process.env.QV_MS_USER;
 const MERCHANT_PASS = ON_AUTOMATION ? merchants.merchantLogin.password : process.env.QV_MS_PASS;
-const PRODUCT = process.env.QV_COUPON_PRODUCT || "Auto NoTax 1789711211900";
-const PRODUCT_UPC = process.env.QV_COUPON_PRODUCT_UPC || "468192725312";
+const PRODUCT = process.env.QV_ITEM_COUPON_PRODUCT_A || "QA Item Coupon Product A";
+const PRODUCT_B = process.env.QV_ITEM_COUPON_PRODUCT_B || "QA Item Coupon Product B";
+// Another store of the same login for "Copy coupon to other stores".
+const COPY_STORE = process.env.QV_COUPON_COPY_STORE || "Chain Smoker";
 
 test.describe("Item coupons", () => {
   test.describe.configure({ mode: "serial", timeout: 180_000 });
@@ -38,16 +47,20 @@ test.describe("Item coupons", () => {
   const nextWeek = ItemCoupons.dayFromToday(7);
 
   test.beforeAll(async ({ browser }) => {
-    test.setTimeout(240_000);
+    test.setTimeout(600_000);
     context = await browser.newContext();
     const page = await context.newPage();
     page.setDefaultNavigationTimeout(120_000);
     coupons = new ItemCoupons(page);
     await navigateToLoginPage(page);
+    const storesPromise = getStores(page);
     await new LoginPage(page).login(STORE, MERCHANT_USER, MERCHANT_PASS);
+    sessionDataStorage.set("storeCount", ((await storesPromise)?.data ?? []).length);
     // The dashboard keeps loading for a while; navigating away at once can hang.
     await page.waitForURL(/\/merchants\/dashboard/, { timeout: 60_000 });
     await page.waitForTimeout(5_000);
+    const products = new Products(page);
+    for (const name of [PRODUCT, PRODUCT_B]) await products.findOrCreateTaxedProduct({ name });
   });
 
   test.afterAll(async () => {
@@ -132,19 +145,6 @@ test.describe("Item coupons", () => {
     await coupons.expectRefused("Discount Percentage is cannot exceed 100.00%");
   });
 
-  test("Existing coupon code is refused", async () => {
-    await coupons.openList();
-    const existing = (await coupons.page.locator("body").innerText()).match(/\n([A-Z0-9]+)\s*\nCoupon Type/);
-    test.skip(!existing, "No item coupon on the store to copy the code from");
-    await coupons.openAddForm("universal");
-    await coupons.codeInput.fill(existing[1]);
-    await coupons.codeInput.press("Tab");
-    await expect(coupons.page.getByText("Coupon name already exist.").first()).toBeVisible();
-    await coupons.typeMoney(coupons.percentInput, "1000");
-    await coupons.setDates(today, nextWeek);
-    await coupons.expectRefused("Coupon name already exist.");
-  });
-
   test("End date before the start date is refused", async () => {
     // The app refuses it but says "End Date is required" although a date is
     // filled in; only the refusal is checked.
@@ -178,7 +178,7 @@ test.describe("Item coupons", () => {
     await coupons.typeMoney(coupons.amountInput, "100");
     await coupons.setDates(today, nextWeek);
     await coupons.qtyBasedToggle.check({ force: true });
-    await coupons.addProduct(PRODUCT_UPC, PRODUCT);
+    await coupons.addProduct(PRODUCT, PRODUCT);
     const chip = coupons.productChip(PRODUCT);
     await expect(chip).toBeVisible();
     await chip.getByPlaceholder("Min Qty").fill("2");
@@ -214,5 +214,263 @@ test.describe("Item coupons", () => {
     created.delete(code.universal);
     await coupons.deleteCoupon(code.specific);
     created.delete(code.specific);
+  });
+
+  // ---------------------------------------------------------------------------
+  // More checks. They are last so that, in this serial suite, a failure here
+  // does not skip the tests above.
+  // ---------------------------------------------------------------------------
+
+  test.describe("more checks", () => {
+    const more = {
+      sameDay: `QAICD${stamp}`,
+      qtyEmpty: `QAICQ${stamp}`,
+      multi: `QAICM${stamp}`,
+      copy: `QAICC${stamp}`,
+      twoA: `QAICA${stamp}`,
+      twoB: `QAICB${stamp}`,
+      raise: `QAICR${stamp}`,
+    };
+    const duplicateMessage = /Coupon (name|code) already exist/;
+
+    test("Specific Item coupon: percentage shows Maximum Discount and refuses over 100", async () => {
+      await coupons.openAddForm("specific");
+      await coupons.percentTypeBtn.click();
+      await expect(coupons.percentInput).toBeVisible();
+      await expect(coupons.page.getByPlaceholder("Enter Maximum Discount Amount")).toBeVisible();
+      await expect(coupons.amountInput).toBeHidden();
+      await coupons.codeInput.fill(code.refused);
+      await coupons.typeMoney(coupons.percentInput, "15000");
+      await expect(coupons.percentInput).toHaveValue("150.00");
+      await coupons.setDates(today, nextWeek);
+      await coupons.expectRefused();
+      await expect(coupons.page.getByText(/Discount Percentage is cannot exceed 100/).first()).toBeVisible();
+    });
+
+    test("Past start and end dates are refused", async () => {
+      await coupons.openAddForm("universal");
+      await coupons.codeInput.fill(code.refused);
+      await coupons.typeMoney(coupons.percentInput, "1000");
+      await coupons.setDates(ItemCoupons.dayFromToday(-3), ItemCoupons.dayFromToday(-1));
+      // The app drops a past date and asks for one.
+      await coupons.expectRefused("Start Date is required", "End Date is required");
+    });
+
+    test("Coupon code takes 15 characters, in capitals, without spaces or symbols", async () => {
+      await coupons.openAddForm("universal");
+      await coupons.codeInput.fill("");
+      await coupons.codeInput.pressSequentially("qa ic-1!abcdefghijklmnopqrst", { delay: 10 });
+      await expect(coupons.codeInput).toHaveValue("QAIC1ABCDEFGHIJ");
+    });
+
+    test("Minimum Quantity takes digits only", async () => {
+      await coupons.openAddForm("universal");
+      await coupons.minQtyInput.fill("");
+      await coupons.minQtyInput.pressSequentially("a-5x", { delay: 20 });
+      await expect(coupons.minQtyInput).toHaveValue("5");
+    });
+
+    test("Coupon with the same start and end date is added", async () => {
+      created.add(more.sameDay);
+      await coupons.openAddForm("universal");
+      await coupons.codeInput.fill(more.sameDay);
+      await coupons.typeMoney(coupons.percentInput, "1000");
+      await coupons.setDates(today, today);
+      await coupons.expectAdded(more.sameDay);
+      await expect(coupons.card(more.sameDay)).toContainText("Universal Coupon");
+      await expect(coupons.card(more.sameDay)).toContainText(`${today} to ${today}`);
+    });
+
+    test("Code of an existing item coupon is refused", async () => {
+      await coupons.openAddForm("universal");
+      await coupons.codeInput.fill(more.sameDay);
+      await coupons.codeInput.press("Tab");
+      await expect(coupons.page.getByText(duplicateMessage).first()).toBeVisible();
+      await coupons.typeMoney(coupons.percentInput, "1000");
+      await coupons.setDates(today, nextWeek);
+      await coupons.expectRefused();
+    });
+
+    test("Order coupon cannot use the code of an item coupon", async () => {
+      // Codes are unique across order and item coupons.
+      const orderCoupons = new Coupons(coupons.page);
+      await orderCoupons.openOrderCouponsPage();
+      await orderCoupons.openAddOrderCouponForm();
+      await orderCoupons.verifyDuplicateCouponNameNotAllowed(more.sameDay);
+    });
+
+    test("Universal coupon percentage can be edited", async () => {
+      await coupons.openEdit(more.sameDay);
+      await expect(coupons.percentInput).toHaveValue("10.00", { timeout: 30_000 });
+      await coupons.typeMoney(coupons.percentInput, "2000");
+      await coupons.saveBtn.click();
+      await expect(coupons.page).toHaveURL(/\/item-coupons\/?$/, { timeout: 60_000 });
+      await coupons.openEdit(more.sameDay);
+      await expect(coupons.percentInput).toHaveValue("20.00", { timeout: 30_000 });
+    });
+
+    test("Quantity based Items with no product Min Qty is added (Min Qty is optional)", async () => {
+      created.add(more.qtyEmpty);
+      await coupons.openAddForm("specific");
+      await coupons.codeInput.fill(more.qtyEmpty);
+      await coupons.typeMoney(coupons.amountInput, "100");
+      await coupons.setDates(today, nextWeek);
+      await coupons.qtyBasedToggle.check({ force: true });
+      await coupons.addProduct(PRODUCT_B, PRODUCT_B);
+      await expect(coupons.productChip(PRODUCT_B).getByPlaceholder("Min Qty")).toHaveValue("");
+      await coupons.expectAdded(more.qtyEmpty);
+      // Frees the product for the next tests.
+      await coupons.deleteCoupon(more.qtyEmpty);
+      created.delete(more.qtyEmpty);
+    });
+
+    test("Two products can be added and one removed; toggles are saved", async () => {
+      created.add(more.multi);
+      await coupons.openAddForm("specific");
+      await coupons.codeInput.fill(more.multi);
+      await coupons.typeMoney(coupons.amountInput, "100");
+      await coupons.setDates(today, nextWeek);
+      await coupons.addProduct(PRODUCT, PRODUCT);
+      await coupons.addProduct(PRODUCT_B, PRODUCT_B);
+      await expect(coupons.productTag(PRODUCT)).toBeVisible();
+      await expect(coupons.productTag(PRODUCT_B)).toBeVisible();
+      await coupons.removeProduct(PRODUCT_B);
+      await expect(coupons.productTag(PRODUCT)).toBeVisible();
+
+      // Toggle order on the Specific Item form: Combine, Quantity based, Altria.
+      await coupons.page.getByRole("checkbox").nth(0).check({ force: true });
+      await coupons.page.getByRole("checkbox").nth(2).check({ force: true });
+      await coupons.expectAdded(more.multi);
+      await expect(coupons.card(more.multi)).toContainText("Specific Item Coupon");
+      await expect(coupons.card(more.multi)).toContainText(`${today} to ${nextWeek}`);
+
+      await coupons.openEdit(more.multi);
+      await expect(coupons.amountInput).toHaveValue("1.00", { timeout: 30_000 });
+      await expect(coupons.productTag(PRODUCT)).toBeVisible();
+      await expect(coupons.page.getByText(PRODUCT_B, { exact: true })).toHaveCount(0);
+      await expect(coupons.page.getByRole("checkbox").nth(0), "Combine with other Discounts").toBeChecked();
+      await expect(coupons.page.getByRole("checkbox").nth(1), "Quantity based Items").not.toBeChecked();
+      await expect(coupons.page.getByRole("checkbox").nth(2), "Altria Funded Discount").toBeChecked();
+    });
+
+    test("Cancel on Edit keeps the saved values", async () => {
+      await coupons.openEdit(more.multi);
+      await expect(coupons.amountInput).toHaveValue("1.00", { timeout: 30_000 });
+      await coupons.typeMoney(coupons.amountInput, "300");
+      await coupons.page.getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect(coupons.page).toHaveURL(/\/item-coupons\/?$/, { timeout: 60_000 });
+      await coupons.openEdit(more.multi);
+      await expect(coupons.amountInput).toHaveValue("1.00", { timeout: 30_000 });
+    });
+
+    test("Edit refuses an empty end date", async () => {
+      await coupons.openEdit(more.multi);
+      await expect(coupons.endDateInput).not.toHaveValue("", { timeout: 30_000 });
+      await coupons.endDateInput.fill("");
+      await coupons.endDateInput.press("Tab");
+      await coupons.saveBtn.click();
+      await expect(coupons.page.getByText("Start date and end date are required").first()).toBeVisible();
+      await expect(coupons.page).toHaveURL(/\/edit-item-coupons\/\d+/);
+      await coupons.page.getByRole("button", { name: "Ok", exact: true }).click();
+      await coupons.deleteCoupon(more.multi);
+      created.delete(more.multi);
+    });
+
+    test("A product can be in two item coupons", async () => {
+      // Allowed, although the form says a product in another deal "will be
+      // moved to the current deal automatically".
+      created.add(more.twoA);
+      created.add(more.twoB);
+      for (const [c, inDeal] of [
+        [more.twoA, false],
+        [more.twoB, true],
+      ]) {
+        await coupons.openAddForm("specific");
+        await coupons.codeInput.fill(c);
+        await coupons.typeMoney(coupons.amountInput, "100");
+        await coupons.setDates(today, nextWeek);
+        await coupons.addProduct(PRODUCT, PRODUCT, { inDeal });
+        await coupons.expectAdded(c);
+      }
+      for (const c of [more.twoA, more.twoB]) {
+        await coupons.openEdit(c);
+        await expect(coupons.productTag(PRODUCT), `${PRODUCT} on ${c}`).toBeVisible({ timeout: 30_000 });
+      }
+      for (const c of [more.twoA, more.twoB]) {
+        await coupons.deleteCoupon(c);
+        created.delete(c);
+      }
+    });
+
+    test("Picker lists only products priced above the discount amount", async () => {
+      await coupons.openAddForm("specific");
+      // $1.00 off: the $20.00 product is listed.
+      await coupons.typeMoney(coupons.amountInput, "100");
+      const cheap = await coupons.pickerShows(PRODUCT, PRODUCT);
+      expect(cheap.row, `${PRODUCT} returned for a $1.00 discount`).toBeTruthy();
+      expect(cheap.shown, `${PRODUCT} listed for a $1.00 discount`).toBe(true);
+      // $25.00 off: it is not.
+      await coupons.typeMoney(coupons.amountInput, "2500");
+      const dear = await coupons.pickerShows(PRODUCT, PRODUCT);
+      expect(dear.row, `${PRODUCT} returned for a $25.00 discount`).toBeUndefined();
+      expect(dear.shown, `${PRODUCT} listed for a $25.00 discount`).toBe(false);
+    });
+
+    test("Raising the discount above a selected product's price removes the product", async () => {
+      test.fail(true, "Bug: the product stays on the coupon after the discount is raised above its price");
+      created.add(more.raise);
+      await coupons.openAddForm("specific");
+      await coupons.codeInput.fill(more.raise);
+      await coupons.typeMoney(coupons.amountInput, "100");
+      await coupons.setDates(today, nextWeek);
+      await coupons.addProduct(PRODUCT, PRODUCT);
+      await coupons.expectAdded(more.raise);
+
+      // $25.00 off the $20.00 product.
+      await coupons.openEdit(more.raise);
+      await expect(coupons.amountInput).toHaveValue("1.00", { timeout: 30_000 });
+      await coupons.typeMoney(coupons.amountInput, "2500");
+      await coupons.saveBtn.click();
+      await expect(coupons.page).toHaveURL(/\/item-coupons\/?$/, { timeout: 60_000 });
+      await coupons.openEdit(more.raise);
+      await expect(coupons.amountInput).toHaveValue("25.00", { timeout: 30_000 });
+      await expect(coupons.page.getByText(PRODUCT, { exact: true }), `${PRODUCT} still on the coupon`).toHaveCount(0);
+    });
+
+    test("Coupon copied to another store appears there", async () => {
+      test.skip(
+        Number(sessionDataStorage.get("storeCount") ?? 0) <= 1,
+        "Copy to other stores needs a login with more than one store",
+      );
+      test.setTimeout(400_000);
+      created.add(more.copy);
+      await coupons.openAddForm("universal");
+      await coupons.codeInput.fill(more.copy);
+      await coupons.typeMoney(coupons.percentInput, "1000");
+      await coupons.setDates(today, nextWeek);
+      await coupons.page.getByPlaceholder(/Search Stores/i).click();
+      await coupons.page.getByText(COPY_STORE, { exact: true }).last().click();
+      await coupons.page.keyboard.press("Escape");
+      const body = await coupons.submitAdd();
+      expect(body?.status, JSON.stringify(body)).toBe(true);
+      expect(body.copy_queued).toBe(true);
+
+      // The store switcher in the header is the same on every page.
+      const header = new Coupons(coupons.page);
+      const home = await header.currentStore();
+      await header.switchStore(COPY_STORE);
+      try {
+        await expect
+          .poll(async () => (await coupons.listCoupons()).some((c) => c.name === more.copy), {
+            timeout: 120_000,
+            intervals: [5_000, 10_000, 20_000],
+            message: `${more.copy} copied to ${COPY_STORE}`,
+          })
+          .toBe(true);
+        await coupons.deleteIfPresent(more.copy);
+      } finally {
+        await header.switchStore(home);
+      }
+    });
   });
 });

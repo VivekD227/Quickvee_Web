@@ -106,9 +106,9 @@ export class ItemCoupons {
     await input.press("Tab");
   }
 
-  // Opens the picker, finds the product, checks it is in no other deal (the
-  // coupon would take it over), selects it and adds it to the coupon.
-  async addProduct(search, title) {
+  // Opens the picker, finds the product, checks whether it is already in a
+  // deal (inDeal: false by default), selects it and adds it to the coupon.
+  async addProduct(search, title, { inDeal = false } = {}) {
     await this.addProductsBtn.click();
     await expect(this.picker).toBeVisible({ timeout: 30_000 });
     const response = this.page.waitForResponse(
@@ -120,9 +120,10 @@ export class ItemCoupons {
     const body = await (await response).json();
     const row = (body.data || []).find((p) => p.product_title === title);
     expect(row, `${title} found by "${search}"`).toBeTruthy();
-    expect(row.is_in_deal, `${title} must not be in another deal`).toBe("0");
+    expect(row.is_in_deal, `${title} ${inDeal ? "already in a deal" : "in no other deal"}`).toBe(inDeal ? "1" : "0");
     await this.picker.getByRole("button", { name: new RegExp(`^${title}`) }).first().click();
-    await this.picker.getByRole("button", { name: /^Add 1 product$/ }).click();
+    // Products already on the coupon stay selected: "Add 2 products" etc.
+    await this.picker.getByRole("button", { name: /^Add \d+ products?$/ }).click();
     await expect(this.picker).toBeHidden();
     return row;
   }
@@ -135,6 +136,41 @@ export class ItemCoupons {
       .filter({ hasText: title })
       .filter({ has: this.page.getByPlaceholder("Min Qty") })
       .last();
+  }
+
+  // Searches the product picker and returns the product_list_with_deal row
+  // for the title (or undefined) and whether the picker shows it. Closes the
+  // picker again.
+  async pickerShows(search, title) {
+    await this.addProductsBtn.click();
+    await expect(this.picker).toBeVisible({ timeout: 30_000 });
+    const response = this.page.waitForResponse(
+      (res) =>
+        PRODUCT_LIST_API.test(res.url()) && (res.request().postData() || "").includes(search),
+      { timeout: 60_000 },
+    );
+    await this.pickerSearch.fill(search);
+    const body = await (await response).json();
+    const row = (body.data || []).find((p) => p.product_title === title);
+    await this.page.waitForTimeout(1_000);
+    const shown = await this.picker.getByRole("button", { name: new RegExp(`^${title}`) }).count();
+    await this.picker.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(this.picker).toBeHidden();
+    return { row, shown: shown > 0 };
+  }
+
+  // A product tag on the form (name and its "remove" cross).
+  productTag(title) {
+    return this.page
+      .locator("div")
+      .filter({ has: this.page.getByText(title, { exact: true }) })
+      .filter({ has: this.page.getByRole("img", { name: "remove" }) })
+      .last();
+  }
+
+  async removeProduct(title) {
+    await this.productTag(title).getByRole("img", { name: "remove" }).click();
+    await expect(this.page.getByText(title, { exact: true })).toHaveCount(0);
   }
 
   // Clicks Add and returns the add_coupon API body (null when the form
@@ -201,14 +237,24 @@ export class ItemCoupons {
   // Cards render after the list call, so the API decides whether the coupon
   // still exists.
   async deleteIfPresent(code) {
-    const listPromise = this.page.waitForResponse(
-      (res) => res.request().method() === "POST" && /get_coupon_list/.test(res.url()),
-      { timeout: 90_000 },
-    );
-    await this.openList();
-    const body = await (await listPromise).json().catch(() => null);
-    if (body && !(body.data ?? []).some((c) => c.name === code)) return;
+    if (!(await this.listCoupons()).some((c) => c.name === code)) return;
     await expect(this.page.getByText(code, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
     await this.deleteCoupon(code);
+  }
+
+  // Item coupons of the current store from the list API. The list body can be
+  // gone when the page fetched it twice, so the page is opened again until a
+  // body is read.
+  async listCoupons() {
+    for (let attempt = 1; ; attempt++) {
+      const listPromise = this.page.waitForResponse(
+        (res) => res.request().method() === "POST" && /get_coupon_list/.test(res.url()),
+        { timeout: 90_000 },
+      );
+      await this.openList();
+      const body = await (await listPromise).json().catch(() => null);
+      if (body) return body.data ?? [];
+      if (attempt === 3) throw new Error("Item coupon list API body could not be read");
+    }
   }
 }
