@@ -69,6 +69,12 @@ test.describe("Coupons Module", () => {
     edited: { code: `QAOCEDT${stamp}`, minOrder: "5.00", discount: "1.00" },
     deleted: { code: `QAOCDEL${stamp}`, minOrder: "5.00", discount: "1.00" },
     limited: { code: `QAOCRDM${stamp}`, minOrder: "5.00", discount: "1.00", redemptionLimit: 1 },
+    // Minimum order exactly the $20 product, and just above it.
+    minEqual: { code: `QAOCMEQ${stamp}`, minOrder: "20.00", discount: "1.00" },
+    minAbove: { code: `QAOCMAB${stamp}`, minOrder: "21.00", discount: "1.00" },
+    limitedTwo: { code: `QAOCRD2${stamp}`, minOrder: "5.00", discount: "1.00", redemptionLimit: 2 },
+    pctNoCap: { code: `QAOCPNC${stamp}`, minOrder: "5.00", discount: "10.00", discountType: "percentage" },
+    moveLater: { code: `QAOCMVL${stamp}`, minOrder: "5.00", discount: "1.00" },
   };
 
   test.beforeAll(async ({ browser }) => {
@@ -385,6 +391,11 @@ test.describe("Coupons Module", () => {
         checkout.edited,
         checkout.deleted,
         checkout.limited,
+        checkout.minEqual,
+        checkout.minAbove,
+        checkout.limitedTwo,
+        checkout.pctNoCap,
+        checkout.moveLater,
       ]) {
         created.add(c.code);
         await coupons.openOrderCouponsPage();
@@ -703,6 +714,87 @@ test.describe("Coupons Module", () => {
         await coupons.switchStore(home);
       }
       await coupons.openOrderCouponsPage();
+    });
+
+    test("Minimum order is checked on the subtotal: equal applies, above is refused", async ({ browser }) => {
+      // $20.00 product, no tax.
+      await openCheckout(browser, 1);
+      const equal = await shop.applyCoupon(checkout.minEqual.code);
+      expect(equal.discount, "minimum order equal to the subtotal").toBe("1.00");
+      await shop.removeCoupon();
+      const above = await shop.applyCoupon(checkout.minAbove.code);
+      expect(above.discount).toBe("");
+      expect(above.note).toContain("Minimum order amount should be $21.00");
+      await shop.removeCoupon();
+
+      // Tax and fees do not count: $20.00 + tax + fee is still under $21.00.
+      const { productId, categoryId } = await taxProduct();
+      await openCheckout(browser, 1, productId, categoryId);
+      expect(await shop.orderTotal()).toBeGreaterThan(21);
+      const taxed = await shop.applyCoupon(checkout.minAbove.code);
+      expect(taxed.discount).toBe("");
+      expect(taxed.note).toContain("Minimum order amount should be $21.00");
+      await shop.removeCoupon();
+    });
+
+    test("Percentage coupon without a maximum discount gives the full percentage", async ({ browser }) => {
+      // 10% of $20.00, no cap.
+      await openCheckout(browser, 1);
+      const result = await shop.applyCoupon(checkout.pctNoCap.code);
+      expect(result.discount).toBe((PRODUCT_PRICE * 0.1).toFixed(2));
+      await shop.removeCoupon();
+    });
+
+    test("List Online coupon can be applied from View All Coupons", async ({ browser }) => {
+      await openCheckout(browser, 1);
+      const result = await shop.applyCouponFromList(checkout.listed.code);
+      expect(result.body.status).toBe(200);
+      expect(result.discount).toBe("1.00");
+      await expect(shop.page.getByPlaceholder("Enter Coupon Code")).toHaveValue(new RegExp(checkout.listed.code));
+      await shop.removeCoupon();
+    });
+
+    test("Coupon moved to a later start date on Edit is refused", async () => {
+      const code = checkout.moveLater.code;
+      const before = await shop.applyCoupon(code);
+      expect(before.discount).toBe("1.00");
+      await shop.removeCoupon();
+
+      await coupons.openOrderCouponsPage();
+      await coupons.openEditCoupon(code);
+      await coupons.startDateInput.fill(coupons.dayFromToday(2));
+      await coupons.endDateInput.fill(coupons.dayFromToday(9));
+      await coupons.endDateInput.press("Tab");
+      await coupons.saveEditedCoupon(code);
+
+      // As for a coupon added with a later start: "Coupon is expired.".
+      const after = await shop.applyCoupon(code);
+      expect(Number(after.body.status)).toBe(400);
+      expect(after.note).toContain(after.body.message);
+      expect(after.discount).toBe("");
+      await shop.removeCoupon();
+    });
+
+    test("Coupon with a redemption limit of 2 is refused after two orders", async ({ browser }) => {
+      // Places two orders (cash, pickup).
+      test.setTimeout(400_000);
+      const code = checkout.limitedTwo.code;
+      for (let i = 1; i <= 2; i++) {
+        await openCheckout(browser, 1);
+        const result = await shop.applyCoupon(code);
+        expect(result.discount, `use ${i} of ${code}`).toBe("1.00");
+        await shop.chooseCashPickup();
+        const order = await shop.placeOrder();
+        expect(order.orderId, JSON.stringify(order)).toBeTruthy();
+        console.log(`Order ${i} with coupon ${code}: ${order.orderId}`);
+        await expect(shop.page.getByText(`Order #${order.orderId}`).first()).toBeVisible({ timeout: 60_000 });
+      }
+      await openCheckout(browser, 1);
+      const third = await shop.applyCoupon(code);
+      expect(Number(third.body.status)).toBe(400);
+      expect(third.note).toContain("This coupon has already been used or it's no longer valid.");
+      expect(third.discount).toBe("");
+      await shop.removeCoupon();
     });
 
     test("Loyalty points can be used together with a coupon", async ({ browser }) => {

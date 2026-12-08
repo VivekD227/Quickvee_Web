@@ -315,6 +315,26 @@ export class OnlineStore {
     return { body, note, discount };
   }
 
+  // Applies a coupon from the "View All Coupons" list on the payment page
+  // (tick its box, then Apply). Returns the check_coupon body and the
+  // "Coupon Discount" line ("" when no discount was given).
+  async applyCouponFromList(code) {
+    await this.page.getByText("View All Coupons", { exact: true }).first().click();
+    const box = this.page.locator(`input.available-coupons-checkbox[value="${code}"]`);
+    await expect(box, `${code} in the coupon list`).toBeVisible({ timeout: 30_000 });
+    await box.check({ force: true });
+    const response = this.page.waitForResponse(
+      (res) => res.request().method() === "POST" && /check_coupon/.test(res.url()),
+      { timeout: 30_000 },
+    );
+    await this.page.getByRole("button", { name: "Apply", exact: true }).last().click();
+    const body = await (await response).json();
+    await this.page.waitForLoadState("networkidle", { timeout: 10_000 }).catch(() => {});
+    const text = await this.page.locator("body").innerText();
+    const discount = (text.match(/Coupon Discount\s*\n?\s*-\s*\$\s*([\d.]+)/) || [])[1] || "";
+    return { body, discount };
+  }
+
   // Takes an applied coupon off, or clears the coupon box.
   async removeCoupon() {
     const remove = this.page.getByText("Remove", { exact: true }).first();

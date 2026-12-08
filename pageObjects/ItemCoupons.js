@@ -138,6 +138,28 @@ export class ItemCoupons {
       .last();
   }
 
+  // Adds one variant of a product with variants: the picker lists the
+  // variants under the product ("S", "M" ...); the form then shows
+  // "<product>~<variant>".
+  async addVariant(search, title, variant) {
+    await this.addProductsBtn.click();
+    await expect(this.picker).toBeVisible({ timeout: 30_000 });
+    const response = this.page.waitForResponse(
+      (res) =>
+        PRODUCT_LIST_API.test(res.url()) && (res.request().postData() || "").includes(search),
+      { timeout: 60_000 },
+    );
+    await this.pickerSearch.fill(search);
+    const body = await (await response).json();
+    const row = (body.data || []).find((p) => p.product_title === title);
+    expect(row?.is_variant, `${title} has variants`).toBe("1");
+    expect(row.variants.map((v) => v.variant_name)).toContain(variant);
+    await this.picker.getByRole("button", { name: new RegExp(`^${variant}\\s`) }).first().click();
+    await this.picker.getByRole("button", { name: /^Add \d+ products?$/ }).click();
+    await expect(this.picker).toBeHidden();
+    return row;
+  }
+
   // Searches the product picker and returns the product_list_with_deal row
   // for the title (or undefined) and whether the picker shows it. Closes the
   // picker again.
@@ -254,7 +276,8 @@ export class ItemCoupons {
       await this.openList();
       const body = await (await listPromise).json().catch(() => null);
       if (body) return body.data ?? [];
-      if (attempt === 3) throw new Error("Item coupon list API body could not be read");
+      if (attempt === 5) throw new Error("Item coupon list API body could not be read");
+      await this.page.waitForTimeout(3_000);
     }
   }
 }

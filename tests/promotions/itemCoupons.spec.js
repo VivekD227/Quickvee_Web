@@ -2,6 +2,7 @@ import { test, expect } from "@playwright/test";
 import { ItemCoupons } from "../../pageObjects/ItemCoupons";
 import { Coupons } from "../../pageObjects/Coupons";
 import { Products } from "../../pageObjects/Products";
+import { OnlineStore } from "../../pageObjects/OnlineStore";
 import { LoginPage } from "../../pageObjects/LoginPage";
 import { navigateToLoginPage } from "../../utilities/helper/navigationHelper";
 import sessionDataStorage from "../../utilities/helper/sessionDataStorage";
@@ -27,6 +28,11 @@ const MERCHANT_USER = ON_AUTOMATION ? merchants.merchantLogin.username : process
 const MERCHANT_PASS = ON_AUTOMATION ? merchants.merchantLogin.password : process.env.QV_MS_PASS;
 const PRODUCT = process.env.QV_ITEM_COUPON_PRODUCT_A || "QA Item Coupon Product A";
 const PRODUCT_B = process.env.QV_ITEM_COUPON_PRODUCT_B || "QA Item Coupon Product B";
+// Product with Size variants S and M, kept in the store the same way.
+const VARIANT_PRODUCT = process.env.QV_ITEM_COUPON_VARIANT_PRODUCT || "QA Item Coupon Variant Product";
+// Approved customer for the online-store check (skipped without it).
+const CUSTOMER_USER = process.env.QV_CUSTOMER_USER;
+const CUSTOMER_PASS = process.env.QV_CUSTOMER_PASS;
 // Another store of the same login for "Copy coupon to other stores".
 const COPY_STORE = process.env.QV_COUPON_COPY_STORE || "Chain Smoker";
 
@@ -61,6 +67,7 @@ test.describe("Item coupons", () => {
     await page.waitForTimeout(5_000);
     const products = new Products(page);
     for (const name of [PRODUCT, PRODUCT_B]) await products.findOrCreateTaxedProduct({ name });
+    await products.findOrCreateVariantProduct({ name: VARIANT_PRODUCT, values: ["S", "M"] });
   });
 
   test.afterAll(async () => {
@@ -230,7 +237,33 @@ test.describe("Item coupons", () => {
       twoA: `QAICA${stamp}`,
       twoB: `QAICB${stamp}`,
       raise: `QAICR${stamp}`,
+      pct: `QAICP${stamp}`,
+      uniQty: `QAICN${stamp}`,
+      qtyEach: `QAICE${stamp}`,
+      editProd: `QAICT${stamp}`,
+      freed: `QAICF${stamp}`,
+      onlineUni: `QAICO${stamp}`,
+      onlineSpec: `QAICL${stamp}`,
+      variant: `QAICV${stamp}`,
+      copySpec: `QAICK${stamp}`,
     };
+    const maxDiscountInput = () => coupons.page.getByPlaceholder("Enter Maximum Discount Amount");
+
+    // Adds a Specific Item coupon ($1.00 off) with the given products.
+    async function addSpecific(c, titles, { qtyBased = false } = {}) {
+      created.add(c);
+      await coupons.openAddForm("specific");
+      await coupons.codeInput.fill(c);
+      await coupons.typeMoney(coupons.amountInput, "100");
+      await coupons.setDates(today, nextWeek);
+      if (qtyBased) await coupons.qtyBasedToggle.check({ force: true });
+      for (const title of titles) await coupons.addProduct(title, title);
+    }
+
+    async function removeCoupon(c) {
+      await coupons.deleteCoupon(c);
+      created.delete(c);
+    }
     const duplicateMessage = /Coupon (name|code) already exist/;
 
     test("Specific Item coupon: percentage shows Maximum Discount and refuses over 100", async () => {
@@ -427,14 +460,197 @@ test.describe("Item coupons", () => {
       await coupons.expectAdded(more.raise);
 
       // $25.00 off the $20.00 product.
-      await coupons.openEdit(more.raise);
-      await expect(coupons.amountInput).toHaveValue("1.00", { timeout: 30_000 });
-      await coupons.typeMoney(coupons.amountInput, "2500");
+      try {
+        await coupons.openEdit(more.raise);
+        await expect(coupons.amountInput).toHaveValue("1.00", { timeout: 30_000 });
+        await coupons.typeMoney(coupons.amountInput, "2500");
+        await coupons.saveBtn.click();
+        await expect(coupons.page).toHaveURL(/\/item-coupons\/?$/, { timeout: 60_000 });
+        await coupons.openEdit(more.raise);
+        await expect(coupons.amountInput).toHaveValue("25.00", { timeout: 30_000 });
+        await expect(coupons.page.getByText(PRODUCT, { exact: true }), `${PRODUCT} still on the coupon`).toHaveCount(0);
+      } finally {
+        // Frees the product for the next tests even when the check fails.
+        await coupons.deleteIfPresent(more.raise);
+        created.delete(more.raise);
+      }
+    });
+
+    test("Specific Item percentage coupon with a Maximum Discount is saved", async () => {
+      created.add(more.pct);
+      await coupons.openAddForm("specific");
+      await coupons.codeInput.fill(more.pct);
+      await coupons.percentTypeBtn.click();
+      await coupons.typeMoney(coupons.percentInput, "1000");
+      await coupons.typeMoney(maxDiscountInput(), "300");
+      await coupons.setDates(today, nextWeek);
+      await coupons.addProduct(PRODUCT, PRODUCT);
+      await coupons.expectAdded(more.pct);
+
+      await coupons.openEdit(more.pct);
+      await expect(coupons.percentInput).toHaveValue("10.00", { timeout: 30_000 });
+      await expect(maxDiscountInput()).toHaveValue("3.00");
+      await expect(coupons.amountInput).toBeHidden();
+      await expect(coupons.productTag(PRODUCT)).toBeVisible();
+      await removeCoupon(more.pct);
+    });
+
+    test("Universal coupon Minimum Quantity is saved", async () => {
+      created.add(more.uniQty);
+      await coupons.openAddForm("universal");
+      await coupons.codeInput.fill(more.uniQty);
+      await coupons.typeMoney(coupons.percentInput, "1000");
+      await coupons.minQtyInput.fill("3");
+      await coupons.setDates(today, nextWeek);
+      await coupons.expectAdded(more.uniQty);
+
+      await coupons.openEdit(more.uniQty);
+      await expect(coupons.percentInput).toHaveValue("10.00", { timeout: 30_000 });
+      await expect(coupons.minQtyInput).toHaveValue("3");
+      await removeCoupon(more.uniQty);
+    });
+
+    test("Quantity based Items: each product keeps its own Min Qty", async () => {
+      await addSpecific(more.qtyEach, [PRODUCT, PRODUCT_B], { qtyBased: true });
+      await coupons.productChip(PRODUCT).getByPlaceholder("Min Qty").fill("2");
+      await coupons.productChip(PRODUCT_B).getByPlaceholder("Min Qty").fill("4");
+      await coupons.expectAdded(more.qtyEach);
+
+      await coupons.openEdit(more.qtyEach);
+      await expect(coupons.productChip(PRODUCT).getByPlaceholder("Min Qty")).toHaveValue("2", { timeout: 30_000 });
+      await expect(coupons.productChip(PRODUCT_B).getByPlaceholder("Min Qty")).toHaveValue("4");
+      await removeCoupon(more.qtyEach);
+    });
+
+    test("Products can be added and removed on Edit", async () => {
+      await addSpecific(more.editProd, [PRODUCT]);
+      await coupons.expectAdded(more.editProd);
+
+      await coupons.openEdit(more.editProd);
+      await expect(coupons.productTag(PRODUCT)).toBeVisible({ timeout: 30_000 });
+      await coupons.addProduct(PRODUCT_B, PRODUCT_B);
+      await coupons.removeProduct(PRODUCT);
       await coupons.saveBtn.click();
       await expect(coupons.page).toHaveURL(/\/item-coupons\/?$/, { timeout: 60_000 });
-      await coupons.openEdit(more.raise);
-      await expect(coupons.amountInput).toHaveValue("25.00", { timeout: 30_000 });
-      await expect(coupons.page.getByText(PRODUCT, { exact: true }), `${PRODUCT} still on the coupon`).toHaveCount(0);
+
+      await coupons.openEdit(more.editProd);
+      await expect(coupons.productTag(PRODUCT_B)).toBeVisible({ timeout: 30_000 });
+      await expect(coupons.page.getByText(PRODUCT, { exact: true })).toHaveCount(0);
+      await removeCoupon(more.editProd);
+    });
+
+    test("Deleting a coupon frees its product", async () => {
+      await addSpecific(more.freed, [PRODUCT]);
+      await coupons.expectAdded(more.freed);
+      const inDeal = async () => {
+        await coupons.openAddForm("specific");
+        await coupons.typeMoney(coupons.amountInput, "100");
+        return (await coupons.pickerShows(PRODUCT, PRODUCT)).row?.is_in_deal;
+      };
+      expect(await inDeal(), `${PRODUCT} in a deal while ${more.freed} exists`).toBe("1");
+      await removeCoupon(more.freed);
+      expect(await inDeal(), `${PRODUCT} after ${more.freed} is deleted`).toBe("0");
+    });
+
+    test("One variant of a product can be put on a coupon", async () => {
+      created.add(more.variant);
+      await coupons.openAddForm("specific");
+      await coupons.codeInput.fill(more.variant);
+      await coupons.typeMoney(coupons.amountInput, "100");
+      await coupons.setDates(today, nextWeek);
+      await coupons.addVariant(VARIANT_PRODUCT, VARIANT_PRODUCT, "S");
+      const tag = new RegExp(`^${VARIANT_PRODUCT}\\s*~\\s*S$`);
+      await expect(coupons.page.getByText(tag)).toBeVisible();
+      await expect(coupons.page.getByText(new RegExp(`${VARIANT_PRODUCT}\\s*~\\s*M`))).toHaveCount(0);
+      await coupons.expectAdded(more.variant);
+
+      await coupons.openEdit(more.variant);
+      await expect(coupons.page.getByText(tag)).toBeVisible({ timeout: 30_000 });
+      await expect(coupons.page.getByText(new RegExp(`${VARIANT_PRODUCT}\\s*~\\s*M`))).toHaveCount(0);
+      await removeCoupon(more.variant);
+    });
+
+    test("Specific Item coupon copied to another store keeps its product", async () => {
+      test.skip(
+        Number(sessionDataStorage.get("storeCount") ?? 0) <= 1,
+        "Copy to other stores needs a login with more than one store",
+      );
+      test.setTimeout(400_000);
+      await addSpecific(more.copySpec, [PRODUCT]);
+      await coupons.page.getByPlaceholder(/Search Stores/i).click();
+      await coupons.page.getByText(COPY_STORE, { exact: true }).last().click();
+      await coupons.page.keyboard.press("Escape");
+      const body = await coupons.submitAdd();
+      expect(body?.status, JSON.stringify(body)).toBe(true);
+      expect(body.copy_queued).toBe(true);
+
+      // The copy brings the product along (added to that store when missing).
+      const header = new Coupons(coupons.page);
+      const home = await header.currentStore();
+      await header.switchStore(COPY_STORE);
+      try {
+        await expect
+          .poll(async () => (await coupons.listCoupons()).some((c) => c.name === more.copySpec), {
+            timeout: 120_000,
+            intervals: [5_000, 10_000, 20_000],
+            message: `${more.copySpec} copied to ${COPY_STORE}`,
+          })
+          .toBe(true);
+        await coupons.openEdit(more.copySpec);
+        await expect(coupons.productTag(PRODUCT), `${PRODUCT} on the copy`).toBeVisible({ timeout: 30_000 });
+        await coupons.deleteIfPresent(more.copySpec);
+      } finally {
+        await header.switchStore(home);
+      }
+      await removeCoupon(more.copySpec);
+    });
+
+    test("Item coupons are not shown or accepted on the online store", async ({ browser }) => {
+      test.skip(!CUSTOMER_USER || !CUSTOMER_PASS, "Set QV_CUSTOMER_USER and QV_CUSTOMER_PASS");
+      test.setTimeout(400_000);
+      created.add(more.onlineUni);
+      await coupons.openAddForm("universal");
+      await coupons.codeInput.fill(more.onlineUni);
+      await coupons.typeMoney(coupons.percentInput, "1000");
+      await coupons.setDates(today, nextWeek);
+      await coupons.expectAdded(more.onlineUni);
+      await addSpecific(more.onlineSpec, [PRODUCT]);
+      await coupons.expectAdded(more.onlineSpec);
+
+      const storeLink = await coupons.page.getByRole("link", { name: /View online store/i }).first().getAttribute("href");
+      const merchantId = storeLink.match(/\/merchant\/([^/?]+)/)[1];
+      const { productId, categoryId } = await new Products(coupons.page).findOrCreateTaxedProduct({ name: PRODUCT });
+      const shopContext = await browser.newContext();
+      try {
+        const shopPage = await shopContext.newPage();
+        shopPage.setDefaultNavigationTimeout(120_000);
+        const shop = new OnlineStore(shopPage, merchantId);
+        await shop.login(CUSTOMER_USER, CUSTOMER_PASS);
+
+        // Not in the store's Coupons popup.
+        const listed = await shop.listedCouponCodes();
+        for (const c of [more.onlineUni, more.onlineSpec]) {
+          expect(listed.api, `${c} in the coupon list`).not.toContain(c);
+          expect(listed.popupText, `${c} in the Coupons popup`).not.toContain(c);
+        }
+
+        // Typed by hand on the payment page, with the coupon's product in the cart.
+        await shop.clearCart();
+        await shop.addProductQuantity(productId, categoryId, 1);
+        await shop.goToPayment();
+        for (const c of [more.onlineUni, more.onlineSpec]) {
+          const result = await shop.applyCoupon(c);
+          expect(Number(result.body.status), `${c} check_coupon status`).toBe(400);
+          expect(result.note).toContain("Coupon Not Found.");
+          expect(result.discount).toBe("");
+          await shop.removeCoupon();
+        }
+        await shop.clearCart();
+      } finally {
+        await shopContext.close();
+      }
+      await removeCoupon(more.onlineUni);
+      await removeCoupon(more.onlineSpec);
     });
 
     test("Coupon copied to another store appears there", async () => {

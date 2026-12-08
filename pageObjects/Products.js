@@ -7435,6 +7435,28 @@ class Products {
     }
     return { productId: String(product.id), categoryId: String(product.cotegory) };
   }
+
+  // A product with variants kept in the store for other tests: found by name,
+  // or added once with the given variant values (first saved attribute, e.g.
+  // Size). Returns { productId, categoryId }.
+  async findOrCreateVariantProduct({ name, values = ["S", "M"], price = "20.00" }) {
+    let product = await this.findProductByTitle(name);
+    if (!product) {
+      await this.addProductBtnClick();
+      await this.selectVariantsProductType();
+      await this.continueAddProductType();
+      await this.addVariantProductWithRequiredFields({ name, price, attributes: [{ values }] });
+      console.log(`Added variant test product "${name}"`);
+      await expect
+        .poll(async () => (product = await this.findProductByTitle(name)), {
+          timeout: 120_000,
+          intervals: [5_000, 10_000, 20_000],
+          message: `"${name}" in the product list`,
+        })
+        .not.toBeNull();
+    }
+    return { productId: String(product.id), categoryId: String(product.cotegory) };
+  }
 }
 
 module.exports = { Products };

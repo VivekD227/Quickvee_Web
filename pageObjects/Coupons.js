@@ -371,7 +371,8 @@ class Coupons {
       await this.openOrderCouponsPage();
       const body = await (await listPromise).json().catch(() => null);
       if (body) return body.data ?? [];
-      if (attempt === 3) throw new Error("Coupon list API body could not be read");
+      if (attempt === 5) throw new Error("Coupon list API body could not be read");
+      await this.page.waitForTimeout(3_000);
     }
   }
 
